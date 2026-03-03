@@ -1,0 +1,1317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Micro-Manager: Immune Response</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #000;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 100vh;
+  font-family: 'Courier New', monospace;
+  overflow: hidden;
+  user-select: none;
+}
+canvas {
+  display: block;
+  cursor: crosshair;
+  border: 1px solid #111;
+}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+
+// ════════════════════════════════════════════════════════════
+//  CANVAS & CONSTANTS
+// ════════════════════════════════════════════════════════════
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const W = canvas.width  = 900;
+const H = canvas.height = 650;
+
+const GS = { MENU:0, PLAYING:1, UPGRADE:2, GAMEOVER:3, VICTORY:4, TRANSITION:5 };
+let gameState = GS.MENU;
+
+// ════════════════════════════════════════════════════════════
+//  INPUT
+// ════════════════════════════════════════════════════════════
+const keys  = {};
+const mouse = { x: W/2, y: H/2, right: false };
+
+window.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'Space') e.preventDefault();
+  if (gameState === GS.MENU && e.code === 'Enter') initGame();
+  if (gameState === GS.GAMEOVER || gameState === GS.VICTORY) {
+    if (e.code === 'Enter' || e.code === 'Space') { gameState = GS.MENU; }
+  }
+});
+window.addEventListener('keyup',  e => { keys[e.code] = false; });
+canvas.addEventListener('mousemove', e => {
+  const r = canvas.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) * (W / r.width);
+  mouse.y = (e.clientY - r.top)  * (H / r.height);
+});
+canvas.addEventListener('mousedown', e => { if (e.button === 2) mouse.right = true; if (gameState === GS.MENU) initGame(); });
+canvas.addEventListener('mouseup',   e => { if (e.button === 2) mouse.right = false; });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+// ════════════════════════════════════════════════════════════
+//  MATH UTILS
+// ════════════════════════════════════════════════════════════
+const rng   = (a, b)      => a + Math.random() * (b - a);
+const rInt  = (a, b)      => Math.floor(rng(a, b + 1));
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp  = (a, b, t)   => a + (b - a) * t;
+const dist  = (a, b)      => Math.hypot(a.x - b.x, a.y - b.y);
+const angle = (a, b)      => Math.atan2(b.y - a.y, b.x - a.x);
+
+// ════════════════════════════════════════════════════════════
+//  ORGAN / LEVEL CONFIGS
+// ════════════════════════════════════════════════════════════
+const ORGANS = [
+  {
+    name: 'Bloodstream', subtitle: 'Tutorial — Basic Pathogens',
+    bg: '#070003', accent: '#ff2244', fog: '#1a000a',
+    waveConfig: [
+      { basic:5, mutated:0, adaptive:0 },
+      { basic:6, mutated:2, adaptive:0 },
+      { basic:4, mutated:3, adaptive:2 },
+    ],
+    hazard: null,
+    boss: { name: 'Hemovirus Prime',  hp:700,  color:'#ff1133', phase2Color:'#ff4400' },
+  },
+  {
+    name: 'Lungs', subtitle: 'Respiratory Zone — Wind Currents',
+    bg: '#000810', accent: '#3388ff', fog: '#001433',
+    waveConfig: [
+      { basic:6, mutated:3, adaptive:0 },
+      { basic:5, mutated:3, adaptive:3 },
+      { basic:4, mutated:4, adaptive:4 },
+    ],
+    hazard: 'wind',
+    boss: { name: 'Pulmonax Omega',   hp:1000, color:'#2277ff', phase2Color:'#00ccff' },
+  },
+  {
+    name: 'Heart', subtitle: 'Final Zone — Rhythm of Doom',
+    bg: '#0b0002', accent: '#cc1144', fog: '#300011',
+    waveConfig: [
+      { basic:8,  mutated:4, adaptive:2 },
+      { basic:6,  mutated:5, adaptive:5 },
+      { basic:5,  mutated:5, adaptive:6 },
+    ],
+    hazard: 'pulse',
+    boss: { name: 'Cardio-Ω Strain',  hp:1400, color:'#cc0033', phase2Color:'#ff0066' },
+  },
+];
+
+// ════════════════════════════════════════════════════════════
+//  UPGRADES
+// ════════════════════════════════════════════════════════════
+const UPGRADES = [
+  // --- OFFENSIVE ---
+  { id:'triple',     name:'Triple Shot',            icon:'🔱', type:'off', desc:'Fire 3 antibodies in a spread pattern.',
+    apply: p => { p.tripleShot = true; } },
+  { id:'rapidfire',  name:'Rapid Fire',             icon:'⚡', type:'off', desc:'Fire rate increased by 60%.',
+    apply: p => { p.fireRate *= 1.6; } },
+  { id:'piercing',   name:'Piercing Antibodies',    icon:'🎯', type:'off', desc:'Antibodies penetrate through enemies.',
+    apply: p => { p.piercing = true; } },
+  { id:'explosive',  name:'Explosive Antibodies',   icon:'💥', type:'off', desc:'Antibodies detonate on impact.',
+    apply: p => { p.explosive = true; } },
+  { id:'chain',      name:'Chain Lightning',        icon:'⚡', type:'off', desc:'Kill shots arc to nearby enemies.',
+    apply: p => { p.chainLightning = true; } },
+  // --- DEFENSIVE ---
+  { id:'memboost',   name:'Membrane Boost',         icon:'❤️', type:'def', desc:'Max health +40. Heal immediately.',
+    apply: p => { p.maxHp += 40; p.hp = Math.min(p.hp+40, p.maxHp); } },
+  { id:'recovery',   name:'Quick Recovery',         icon:'💚', type:'def', desc:'Regeneration rate tripled.',
+    apply: p => { p.healRate *= 3; } },
+  { id:'energycell', name:'Energy Cells',           icon:'🔋', type:'def', desc:'Max immune energy +50.',
+    apply: p => { p.maxEnergy += 50; p.energy = Math.min(p.energy+50, p.maxEnergy); } },
+  { id:'dashreflex', name:'Reflex Boost',           icon:'💨', type:'def', desc:'Dash cooldown reduced by 40%.',
+    apply: p => { p.dashMax = Math.floor(p.dashMax * 0.6); } },
+  // --- MUTATION ---
+  { id:'glasscannon',name:'Glass Cannon',           icon:'🧬', type:'mut', desc:'Damage ×2.2 — but max HP −40.',
+    apply: p => { p.damage *= 2.2; p.maxHp = Math.max(20, p.maxHp-40); p.hp = Math.min(p.hp, p.maxHp); } },
+  { id:'absorption', name:'Viral Absorption',       icon:'🧪', type:'mut', desc:'Gain 6 HP per kill.',
+    apply: p => { p.absorption = true; } },
+  { id:'poisontrail',name:'Poison Trail',           icon:'☠️', type:'mut', desc:'Leave a damaging toxin trail.',
+    apply: p => { p.poisonTrail = true; } },
+  { id:'overclock',  name:'Overclock Mode',         icon:'🔥', type:'mut', desc:'+25% all stats. Drains energy over time.',
+    apply: p => { p.damage *= 1.25; p.fireRate *= 1.25; p.speed *= 1.25; p.overclocked = true; } },
+];
+
+// ════════════════════════════════════════════════════════════
+//  PARTICLE SYSTEM
+// ════════════════════════════════════════════════════════════
+const particles = [];
+
+function spawnParts(x, y, color, count=8, speed=3, life=40, size=3) {
+  for (let i = 0; i < count; i++) {
+    const a = rng(0, Math.PI*2), s = rng(0.5, speed);
+    particles.push({ x, y, color, vx: Math.cos(a)*s, vy: Math.sin(a)*s, life, maxLife: life, size: rng(1, size) });
+  }
+}
+
+function updateParticles() {
+  for (let i = particles.length-1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy;
+    p.vx *= 0.93; p.vy *= 0.93;
+    if (--p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.save();
+    ctx.globalAlpha = p.life / p.maxLife;
+    ctx.fillStyle   = p.color;
+    ctx.shadowColor = p.color;
+    ctx.shadowBlur  = 8;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size * (p.life/p.maxLife), 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+//  BULLETS
+// ════════════════════════════════════════════════════════════
+class Bullet {
+  constructor(x, y, vx, vy, dmg, col='#aaffee', piercing=false, explosive=false) {
+    Object.assign(this, { x, y, vx, vy, damage:dmg, color:col, piercing, explosive, r:5, dead:false, trail:[] });
+  }
+  update() {
+    this.trail.push({x:this.x, y:this.y});
+    if (this.trail.length > 7) this.trail.shift();
+    this.x += this.vx; this.y += this.vy;
+    if (this.x<-30||this.x>W+30||this.y<-30||this.y>H+30) this.dead = true;
+  }
+  draw() {
+    for (let i = 0; i < this.trail.length; i++) {
+      ctx.globalAlpha = (i/this.trail.length)*0.35;
+      ctx.fillStyle   = this.color;
+      ctx.beginPath();
+      ctx.arc(this.trail[i].x, this.trail[i].y, this.r*(i/this.trail.length), 0, Math.PI*2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    ctx.save();
+    ctx.shadowColor = this.color; ctx.shadowBlur = 14;
+    ctx.fillStyle   = this.color;
+    ctx.beginPath(); ctx.arc(this.x, this.y, this.r, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(this.x, this.y, 2, 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+  }
+}
+
+class EnemyBullet {
+  constructor(x, y, vx, vy, homing=false, pierce=false) {
+    Object.assign(this, { x, y, vx, vy, homing, shieldPierce:pierce, r:5, damage:12, dead:false, age:0 });
+    this.color = homing ? '#ff44aa' : '#ff8833';
+  }
+  update(px, py) {
+    this.age++;
+    if (this.homing && this.age < 70) {
+      const a = Math.atan2(py-this.y, px-this.x);
+      this.vx = lerp(this.vx, Math.cos(a)*4, 0.06);
+      this.vy = lerp(this.vy, Math.sin(a)*4, 0.06);
+    }
+    // Wind effect in Lungs
+    if (currentOrgan === 1) { this.x += wind.x*0.3; this.y += wind.y*0.3; }
+    this.x += this.vx; this.y += this.vy;
+    if (this.x<-40||this.x>W+40||this.y<-40||this.y>H+40) this.dead = true;
+  }
+  draw() {
+    ctx.save();
+    ctx.shadowColor=this.color; ctx.shadowBlur=12;
+    ctx.fillStyle=this.color;
+    ctx.beginPath(); ctx.arc(this.x,this.y,this.r,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle='#fff';
+    ctx.beginPath(); ctx.arc(this.x,this.y,2,0,Math.PI*2); ctx.fill();
+    ctx.restore();
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+//  ENEMIES
+// ════════════════════════════════════════════════════════════
+let enemyBullets = [];
+
+class Enemy {
+  constructor(x, y, hp, spd, color, type) {
+    Object.assign(this, { x, y, hp, maxHp:hp, speed:spd, color, type, dead:false, angle:0, wobble:rng(0,Math.PI*2), dna:10 });
+    this.r         = type==='mutated' ? 21 : type==='adaptive' ? 19 : 17;
+    this.shootRate = type==='basic' ? 110 : type==='mutated' ? 80 : 62;
+    this.shootTimer= rng(30, this.shootRate);
+    this.armored   = false;
+    this.shieldPierce = false;
+    this.dna       = type==='basic' ? 10 : type==='mutated' ? 22 : 38;
+    this.spiralAngle = 0;
+    this.minionTimer = 0;
+    this.minionReady = false;
+    this.divided = false;
+    // Mutated shield
+    this.hasShield = type==='mutated' && Math.random()<0.4;
+    this.shieldHp  = 35;
+    // Adaptive flags (set by evolution)
+    this.useHoming    = false;
+    this.spawnMinions = false;
+  }
+
+  update(px, py) {
+    const a = Math.atan2(py-this.y, px-this.x);
+    let spd = this.speed;
+    // Wind drift in Lungs
+    if (currentOrgan === 1) { this.x += wind.x*0.4; this.y += wind.y*0.4; }
+    this.x = clamp(this.x + Math.cos(a)*spd, this.r, W-this.r);
+    this.y = clamp(this.y + Math.sin(a)*spd, this.r, H-this.r);
+    this.angle += 0.025; this.wobble += 0.04;
+
+    this.shootTimer--;
+    if (this.shootTimer <= 0) { this.shootTimer = this.shootRate; this.shoot(px, py); }
+
+    // Adaptive minion spawn
+    if (this.spawnMinions && this.type==='adaptive') {
+      this.minionTimer--;
+      if (this.minionTimer <= 0) { this.minionTimer = 200; this.minionReady = true; }
+    }
+  }
+
+  shoot(px, py) {
+    const ang = Math.atan2(py-this.y, px-this.x);
+    if (this.type === 'basic') {
+      enemyBullets.push(new EnemyBullet(this.x, this.y, Math.cos(ang)*3, Math.sin(ang)*3, false, this.shieldPierce));
+    } else if (this.type === 'mutated') {
+      // Spiral burst
+      for (let i = 0; i < 4; i++) {
+        const a = this.spiralAngle + i*(Math.PI/2);
+        enemyBullets.push(new EnemyBullet(this.x, this.y, Math.cos(a)*2.5, Math.sin(a)*2.5, false, this.shieldPierce));
+      }
+      this.spiralAngle += 0.35;
+    } else {
+      // Adaptive
+      if (this.useHoming) {
+        enemyBullets.push(new EnemyBullet(this.x, this.y, Math.cos(ang)*2.2, Math.sin(ang)*2.2, true, this.shieldPierce));
+      } else {
+        for (let i = -1; i <= 1; i++) {
+          const a = ang + i*0.28;
+          enemyBullets.push(new EnemyBullet(this.x, this.y, Math.cos(a)*3.2, Math.sin(a)*3.2, false, this.shieldPierce));
+        }
+      }
+    }
+  }
+
+  takeDamage(dmg) {
+    if (this.hasShield && this.shieldHp > 0) {
+      this.shieldHp -= dmg;
+      spawnParts(this.x, this.y, '#aaaaff', 3, 1.5, 15);
+      if (this.shieldHp <= 0) this.hasShield = false;
+      return false;
+    }
+    if (this.armored) dmg = Math.ceil(dmg * 0.35);
+    this.hp -= dmg;
+    spawnParts(this.x, this.y, '#fff', 3, 2, 18);
+    if (this.hp <= 0) { this.dead = true; spawnParts(this.x, this.y, this.color, 18, 6, 60, 5); return true; }
+    return false;
+  }
+
+  draw() {
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    ctx.rotate(this.angle);
+    ctx.shadowColor = this.color; ctx.shadowBlur = 18;
+    // Body
+    ctx.fillStyle = this.color;
+    ctx.beginPath(); ctx.arc(0,0,this.r,0,Math.PI*2); ctx.fill();
+    // Spikes
+    const spikes = this.type==='basic'?6:this.type==='mutated'?8:10;
+    for (let i = 0; i < spikes; i++) {
+      const a = (i/spikes)*Math.PI*2;
+      const sr = this.r + 7 + Math.sin(this.wobble+i)*3;
+      ctx.beginPath(); ctx.arc(Math.cos(a)*sr, Math.sin(a)*sr, 3.5, 0, Math.PI*2); ctx.fill();
+    }
+    // Inner glow
+    const g = ctx.createRadialGradient(0,0,0,0,0,this.r);
+    g.addColorStop(0,'rgba(255,255,255,0.45)'); g.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0,0,this.r,0,Math.PI*2); ctx.fill();
+    ctx.restore();
+
+    // Shield ring
+    if (this.hasShield && this.shieldHp>0) {
+      ctx.save(); ctx.strokeStyle=`rgba(170,170,255,${0.5+Math.sin(Date.now()*0.008)*0.3})`;
+      ctx.lineWidth=2.5; ctx.shadowColor='#aaaaff'; ctx.shadowBlur=12;
+      ctx.beginPath(); ctx.arc(this.x,this.y,this.r+9,0,Math.PI*2); ctx.stroke(); ctx.restore();
+    }
+    // Armor indicator
+    if (this.armored) {
+      ctx.save(); ctx.strokeStyle='#ffdd00'; ctx.lineWidth=2.5;
+      ctx.beginPath(); ctx.arc(this.x,this.y,this.r+4,0,Math.PI*2); ctx.stroke(); ctx.restore();
+    }
+    // HP bar
+    const bw = this.r*2+10, bx=this.x-bw/2, by=this.y-this.r-13;
+    ctx.fillStyle='#222'; ctx.fillRect(bx,by,bw,5);
+    ctx.fillStyle=this.hp>this.maxHp*0.5?'#00ff88':'#ff4444';
+    ctx.fillRect(bx,by,bw*(this.hp/this.maxHp),5);
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+//  BOSS
+// ════════════════════════════════════════════════════════════
+class Boss {
+  constructor(cfg) {
+    this.cfg     = cfg;
+    this.name    = cfg.name;
+    this.hp      = cfg.hp; this.maxHp = cfg.hp;
+    this.color   = cfg.color;
+    this.x = W/2; this.y = 120;
+    this.r       = 58;
+    this.dead    = false;
+    this.phase   = 1; this.enraged = false;
+    this.angle   = 0; this.orbitAngle = 0;
+    this.attackTimer = 0; this.pattern = 0;
+    this.patternClock= 0; this.patternDur = 200;
+    this.bullets = [];
+    this.dna     = 250;
+    this.flashTimer = 0;
+  }
+
+  update(px, py) {
+    // Phase 2 trigger
+    if (this.hp < this.maxHp*0.5 && !this.enraged) {
+      this.enraged = true; this.phase = 2;
+      this.color = this.cfg.phase2Color;
+      spawnParts(this.x, this.y, this.color, 50, 10, 100, 6);
+      this.flashTimer = 30;
+      this.pattern = 0; this.patternClock = 0;
+    }
+    // Orbit movement
+    this.orbitAngle += this.enraged ? 0.014 : 0.008;
+    const tx = W/2 + Math.cos(this.orbitAngle)*160;
+    const ty = H/2 + Math.sin(this.orbitAngle)*90;
+    this.x = lerp(this.x, tx, 0.04);
+    this.y = lerp(this.y, ty, 0.04);
+    this.angle += this.enraged ? 0.035 : 0.018;
+    if (this.flashTimer>0) this.flashTimer--;
+
+    this.attackTimer++;
+    this.patternClock++;
+    if (this.patternClock >= this.patternDur) {
+      this.patternClock = 0;
+      this.pattern = (this.pattern+1) % (this.enraged ? 3 : 2);
+    }
+    const fireEvery = this.enraged ? 12 : 20;
+    if (this.attackTimer % fireEvery === 0) this.fire(px, py);
+
+    // Update bullets
+    for (let i=this.bullets.length-1;i>=0;i--) {
+      this.bullets[i].update(px,py);
+      if (this.bullets[i].dead) this.bullets.splice(i,1);
+    }
+    // Heartbeat wall in Heart level
+    if (currentOrgan===2 && this.attackTimer % 90===0) {
+      this.fireHeartWall();
+    }
+  }
+
+  fire(px, py) {
+    switch (this.pattern) {
+      case 0: { // Radial burst
+        const n = this.enraged ? 18 : 10;
+        for (let i=0;i<n;i++) {
+          const a=(i/n)*Math.PI*2+this.angle;
+          this.bullets.push(new EnemyBullet(this.x,this.y,Math.cos(a)*2.8,Math.sin(a)*2.8));
+        }
+        break; }
+      case 1: { // Spiral arm
+        for (let i=0;i<5;i++) {
+          const a=this.attackTimer*0.12+i*(Math.PI*2/5);
+          this.bullets.push(new EnemyBullet(this.x,this.y,Math.cos(a)*3.2,Math.sin(a)*3.2));
+        }
+        break; }
+      case 2: { // Homing cluster (phase 2 only)
+        for (let i=0;i<6;i++) {
+          const a=Math.atan2(py-this.y,px-this.x)+rng(-0.6,0.6);
+          this.bullets.push(new EnemyBullet(this.x,this.y,Math.cos(a)*2.2,Math.sin(a)*2.2,true));
+        }
+        break; }
+    }
+  }
+
+  fireHeartWall() {
+    const sides=[0,1,2,3];
+    for (const side of sides) {
+      for (let i=0;i<5;i++) {
+        let bx,by,vx,vy;
+        const t=(i+0.5)/5;
+        if(side===0){bx=t*W;by=0;vx=0;vy=3;}
+        else if(side===1){bx=W;by=t*H;vx=-3;vy=0;}
+        else if(side===2){bx=t*W;by=H;vx=0;vy=-3;}
+        else{bx=0;by=t*H;vx=3;vy=0;}
+        this.bullets.push(new EnemyBullet(bx,by,vx,vy));
+      }
+    }
+  }
+
+  takeDamage(dmg) {
+    this.hp -= dmg;
+    spawnParts(this.x,this.y,'#fff',4,3,22);
+    if (this.hp<=0) { this.dead=true; spawnParts(this.x,this.y,this.color,70,12,140,7); }
+  }
+
+  draw() {
+    // Boss bullets
+    for (const b of this.bullets) b.draw();
+
+    ctx.save(); ctx.translate(this.x,this.y);
+    if (this.flashTimer>0 && this.flashTimer%4<2) ctx.globalAlpha=0.5;
+
+    ctx.shadowColor=this.color; ctx.shadowBlur = this.enraged?50:28;
+    // Outer rings
+    for (let r=0;r<3;r++) {
+      ctx.globalAlpha=(0.15+r*0.15)*(this.flashTimer>0?0.5:1);
+      ctx.strokeStyle=this.color; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.arc(0,0,this.r+r*16+(Math.sin(this.angle+r)*5),0,Math.PI*2); ctx.stroke();
+    }
+    ctx.globalAlpha=1;
+    // Body
+    ctx.fillStyle=this.color;
+    ctx.beginPath(); ctx.arc(0,0,this.r,0,Math.PI*2); ctx.fill();
+    // Spikes
+    for (let i=0;i<14;i++) {
+      const a=(i/14)*Math.PI*2, sr=this.r+22+Math.sin(this.angle*2+i)*5;
+      ctx.fillStyle=this.color;
+      ctx.beginPath(); ctx.arc(Math.cos(a)*sr,Math.sin(a)*sr,6,0,Math.PI*2); ctx.fill();
+    }
+    // Inner radial
+    const g=ctx.createRadialGradient(0,0,0,0,0,this.r);
+    g.addColorStop(0,'rgba(255,255,255,0.55)'); g.addColorStop(0.6,'rgba(255,255,255,0.08)'); g.addColorStop(1,'rgba(0,0,0,0.4)');
+    ctx.fillStyle=g; ctx.beginPath(); ctx.arc(0,0,this.r,0,Math.PI*2); ctx.fill();
+    // Phase 2 aura
+    if (this.enraged) {
+      ctx.globalAlpha=0.2+Math.sin(Date.now()*0.012)*0.15;
+      ctx.strokeStyle='#fff'; ctx.lineWidth=1.5;
+      ctx.beginPath(); ctx.arc(0,0,this.r*1.8,0,Math.PI*2); ctx.stroke();
+      ctx.globalAlpha=1;
+    }
+    ctx.restore();
+
+    // Boss HP bar
+    const bw=400, bx=(W-bw)/2, by=14;
+    ctx.fillStyle='#111'; ctx.fillRect(bx-2,by-2,bw+4,22);
+    ctx.fillStyle='#333'; ctx.fillRect(bx,by,bw,18);
+    const hf=Math.max(0,this.hp/this.maxHp);
+    const hcol=this.enraged?'#ff1155':'#ff6600';
+    ctx.fillStyle=hcol; ctx.fillRect(bx,by,bw*hf,18);
+    // Phase divider line
+    ctx.fillStyle='rgba(255,255,255,0.4)'; ctx.fillRect(bx+bw/2-1,by,2,18);
+    ctx.fillStyle='#fff'; ctx.font='bold 11px Courier New'; ctx.textAlign='center';
+    ctx.shadowColor=hcol; ctx.shadowBlur=8;
+    ctx.fillText(`${this.enraged?'⚠️ ENRAGED — ':''}${this.name}  [Phase ${this.phase}]`, W/2, by+13);
+    ctx.shadowBlur=0;
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+//  PLAYER
+// ════════════════════════════════════════════════════════════
+class Player {
+  constructor() {
+    this.x = W/2; this.y = H/2;
+    this.hp = 100; this.maxHp = 100;
+    this.energy = 100; this.maxEnergy = 100;
+    this.speed = 3.6; this.damage = 15; this.fireRate = 1;
+    this.healRate = 0.025; this.r = 15;
+    // Upgrades
+    this.tripleShot=false; this.piercing=false; this.explosive=false;
+    this.chainLightning=false; this.absorption=false; this.poisonTrail=false; this.overclocked=false;
+    // Ability cooldowns
+    this.dashMax=115; this.dashCD=0; this.dashing=false; this.dashTimer=0;
+    this.invincible=false; this.invincTimer=0;
+    this.shielding=false;
+    // Internals
+    this.shootTimer=0; this.angle=0;
+    this.trail=[]; this.poisonPads=[];
+    this.dead=false;
+    this.vx=0; this.vy=0;
+  }
+
+  update() {
+    // Heal over time
+    this.hp = Math.min(this.maxHp, this.hp + this.healRate);
+    // Overclock energy drain
+    if (this.overclocked) { this.energy -= 0.04; if(this.energy<0){this.energy=0;} }
+
+    // Movement input
+    let dx=0,dy=0;
+    if(keys['KeyW']||keys['ArrowUp'])    dy-=1;
+    if(keys['KeyS']||keys['ArrowDown'])  dy+=1;
+    if(keys['KeyA']||keys['ArrowLeft'])  dx-=1;
+    if(keys['KeyD']||keys['ArrowRight']) dx+=1;
+    const len=Math.hypot(dx,dy); if(len>0){dx/=len;dy/=len;}
+    this.vx=dx*this.speed; this.vy=dy*this.speed;
+
+    // Wind force (Lungs)
+    if (currentOrgan===1) { this.vx+=wind.x*0.5; this.vy+=wind.y*0.5; }
+
+    // Dash
+    if(this.dashCD>0) this.dashCD--;
+    if(keys['Space'] && this.dashCD===0 && !this.dashing && (Math.abs(dx)+Math.abs(dy)>0)) {
+      this.dashing=true; this.dashTimer=14; this.dashCD=this.dashMax;
+      this.invincible=true; this.invincTimer=20;
+      spawnParts(this.x,this.y,'#aaffee',14,5,25);
+      evo.dashes++;
+    }
+    if(this.dashing){ this.dashTimer--; this.vx*=4.5; this.vy*=4.5; if(this.dashTimer<=0) this.dashing=false; }
+    if(this.invincTimer>0){this.invincTimer--; if(this.invincTimer<=0) this.invincible=false;}
+
+    // Shield
+    this.shielding=(keys['ShiftLeft']||keys['ShiftRight']||mouse.right) && this.energy>0;
+    if(this.shielding){ this.energy-=0.45; evo.shieldTime++; }
+    else { this.energy=Math.min(this.maxEnergy, this.energy+0.18); }
+
+    this.x=clamp(this.x+this.vx, this.r, W-this.r);
+    this.y=clamp(this.y+this.vy, this.r, H-this.r);
+    this.angle=Math.atan2(mouse.y-this.y, mouse.x-this.x);
+
+    // Trail
+    this.trail.unshift({x:this.x,y:this.y});
+    if(this.trail.length>14) this.trail.pop();
+
+    // Poison pads
+    if(this.poisonTrail && (Math.abs(this.vx)>0.2||Math.abs(this.vy)>0.2) && Math.random()<0.25) {
+      this.poisonPads.push({x:this.x,y:this.y,r:13,life:70,maxLife:70});
+    }
+    for(let i=this.poisonPads.length-1;i>=0;i--){ if(--this.poisonPads[i].life<=0) this.poisonPads.splice(i,1); }
+
+    // Shoot (auto toward mouse)
+    this.shootTimer--;
+    const si = Math.max(5, Math.floor(22/this.fireRate));
+    if(this.shootTimer<=0){ this.shootTimer=si; this.shoot(); }
+    evo.dmgRate+=0.005;
+  }
+
+  shoot() {
+    const spd=7.5, ang=this.angle, dmg=this.damage;
+    const make=(a)=>new Bullet(this.x,this.y,Math.cos(a)*spd,Math.sin(a)*spd,dmg,'#aaffee',this.piercing,this.explosive);
+    if(this.tripleShot){ playerBullets.push(make(ang-0.2),make(ang),make(ang+0.2)); }
+    else               { playerBullets.push(make(ang)); }
+  }
+
+  takeDamage(dmg, pierces=false) {
+    if(this.invincible) return;
+    if(this.shielding && !pierces){ spawnParts(this.x,this.y,'#88aaff',8,3,25); return; }
+    this.hp-=dmg;
+    this.invincible=true; this.invincTimer=28;
+    spawnParts(this.x,this.y,'#ff4444',10,4,32);
+    if(this.hp<=0) this.dead=true;
+  }
+
+  draw() {
+    // Poison pads
+    for(const p of this.poisonPads){
+      ctx.save(); ctx.globalAlpha=(p.life/p.maxLife)*0.28;
+      ctx.fillStyle='#44ff66'; ctx.shadowColor='#44ff66'; ctx.shadowBlur=10;
+      ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.fill(); ctx.restore();
+    }
+    // Motion trail
+    for(let i=this.trail.length-1;i>=0;i--){
+      ctx.globalAlpha=(1-i/this.trail.length)*0.12;
+      ctx.fillStyle='#aaffee';
+      ctx.beginPath(); ctx.arc(this.trail[i].x,this.trail[i].y,this.r*(1-i/this.trail.length),0,Math.PI*2); ctx.fill();
+    }
+    ctx.globalAlpha=1;
+
+    ctx.save(); ctx.translate(this.x,this.y);
+    // Invincibility flash
+    if(this.invincible && !this.dashing && this.invincTimer%5<2) ctx.globalAlpha=0.35;
+
+    // Shield aura
+    if(this.shielding){
+      ctx.save(); ctx.strokeStyle=`rgba(150,180,255,${0.55+Math.sin(Date.now()*0.015)*0.3})`;
+      ctx.lineWidth=3; ctx.shadowColor='#aaaaff'; ctx.shadowBlur=22;
+      ctx.beginPath(); ctx.arc(0,0,this.r+13,0,Math.PI*2); ctx.stroke(); ctx.restore();
+    }
+    // Dash trail
+    if(this.dashing){
+      ctx.save(); ctx.shadowColor='#aaffee'; ctx.shadowBlur=30; ctx.strokeStyle='#aaffee'; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.arc(0,0,this.r+10,0,Math.PI*2); ctx.stroke(); ctx.restore();
+    }
+
+    ctx.shadowColor='#aaffee'; ctx.shadowBlur=16;
+    // Membrane
+    ctx.strokeStyle='rgba(255,255,255,0.9)'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.arc(0,0,this.r,0,Math.PI*2); ctx.stroke();
+    // Cell fill
+    const g=ctx.createRadialGradient(0,0,0,0,0,this.r);
+    g.addColorStop(0,'rgba(180,255,255,0.85)'); g.addColorStop(0.5,'rgba(80,190,220,0.4)'); g.addColorStop(1,'rgba(30,80,140,0.1)');
+    ctx.fillStyle=g; ctx.beginPath(); ctx.arc(0,0,this.r,0,Math.PI*2); ctx.fill();
+    // Nucleus
+    ctx.fillStyle='#aaffff'; ctx.shadowBlur=8;
+    ctx.beginPath(); ctx.arc(0,0,5,0,Math.PI*2); ctx.fill();
+    // Aim line
+    ctx.strokeStyle='rgba(255,255,255,0.5)'; ctx.lineWidth=1.5; ctx.shadowBlur=4;
+    ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(Math.cos(this.angle)*(this.r+6),Math.sin(this.angle)*(this.r+6)); ctx.stroke();
+
+    ctx.restore(); ctx.globalAlpha=1;
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+//  EVOLUTION SYSTEM
+// ════════════════════════════════════════════════════════════
+const evo = { dashes:0, shieldTime:0, dmgRate:0, kills:0 };
+
+function getAdaptations() {
+  const a=[];
+  if(evo.dashes>10)       a.push('homing');
+  if(evo.shieldTime>350)  a.push('pierce');
+  if(evo.dmgRate>60)      a.push('armor');
+  if(evo.kills>25)        a.push('minions');
+  return a;
+}
+
+function applyEvo(e) {
+  const a=getAdaptations();
+  if(a.includes('homing') && e.type==='adaptive') e.useHoming=true;
+  if(a.includes('pierce'))                         e.shieldPierce=true;
+  if(a.includes('armor') && Math.random()<0.3)     e.armored=true;
+  if(a.includes('minions') && e.type==='adaptive') { e.spawnMinions=true; e.minionTimer=200; }
+}
+
+// ════════════════════════════════════════════════════════════
+//  WORLD STATE
+// ════════════════════════════════════════════════════════════
+let player, playerBullets=[], enemies=[], boss=null;
+let currentOrgan=0, currentWave=0, dna=0;
+let isBossWave=false;
+let upgradeChoices=[], usedUpgradeIds=[];
+let bgDots=[], gameTime=0;
+let wind={x:0,y:0}, windTimer=0;
+let heartTimer=0;
+let transitionTimer=0, transitionMsg='';
+let screenFlash=0, screenFlashColor='#fff';
+
+// ════════════════════════════════════════════════════════════
+//  BACKGROUND
+// ════════════════════════════════════════════════════════════
+function initBg() {
+  bgDots=[];
+  const org=ORGANS[currentOrgan];
+  for(let i=0;i<50;i++){
+    bgDots.push({x:rng(0,W),y:rng(0,H),r:rng(1,4),spd:rng(0.15,0.6),
+      ang:rng(0,Math.PI*2),col:org.accent,alpha:rng(0.06,0.3)});
+  }
+}
+
+function updateBg() {
+  for(const d of bgDots){
+    d.x+=Math.cos(d.ang)*d.spd; d.y+=Math.sin(d.ang)*d.spd;
+    d.ang+=rng(-0.04,0.04);
+    if(d.x<-10||d.x>W+10||d.y<-10||d.y>H+10){d.x=rng(0,W);d.y=rng(0,H);}
+  }
+  // Wind cycle (Lungs)
+  if(currentOrgan===1){ windTimer++; if(windTimer%200===0){ const a=rng(0,Math.PI*2); wind={x:Math.cos(a)*0.85,y:Math.sin(a)*0.85}; } }
+  else wind={x:0,y:0};
+  // Heartbeat tick (Heart)
+  if(currentOrgan===2) heartTimer++;
+}
+
+function drawBg() {
+  const org=ORGANS[currentOrgan];
+  ctx.fillStyle=org.bg; ctx.fillRect(0,0,W,H);
+  ctx.save();
+  for(const d of bgDots){
+    ctx.globalAlpha=d.alpha; ctx.strokeStyle=d.col; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.arc(d.x,d.y,d.r*3,0,Math.PI*2); ctx.stroke();
+    ctx.globalAlpha=d.alpha*1.5; ctx.fillStyle=d.col;
+    ctx.beginPath(); ctx.arc(d.x,d.y,d.r,0,Math.PI*2); ctx.fill();
+  }
+  ctx.restore();
+  // Heartbeat flash (Heart)
+  if(currentOrgan===2){
+    const beat=Math.max(0,1-(heartTimer%75)/22);
+    if(beat>0){ ctx.save();ctx.globalAlpha=beat*0.12;ctx.fillStyle='#ff0033';ctx.fillRect(0,0,W,H);ctx.restore(); }
+  }
+  // Wind streaks (Lungs)
+  if(currentOrgan===1){
+    ctx.save(); ctx.strokeStyle='#2244aa'; ctx.lineWidth=1; ctx.globalAlpha=0.12;
+    for(let i=0;i<8;i++){
+      const sx=(windTimer*0.4+i*(W/8))%W, sy=50+i*70;
+      ctx.beginPath(); ctx.moveTo(sx,sy); ctx.lineTo(sx+wind.x*70,sy+wind.y*70); ctx.stroke();
+    }
+    ctx.restore();
+  }
+  // Vignette
+  const v=ctx.createRadialGradient(W/2,H/2,H*0.25,W/2,H/2,H*0.9);
+  v.addColorStop(0,'rgba(0,0,0,0)'); v.addColorStop(1,'rgba(0,0,0,0.65)');
+  ctx.fillStyle=v; ctx.fillRect(0,0,W,H);
+}
+
+// ════════════════════════════════════════════════════════════
+//  HUD
+// ════════════════════════════════════════════════════════════
+function drawHUD() {
+  const org=ORGANS[currentOrgan];
+  // Bottom panel
+  ctx.fillStyle='rgba(0,0,0,0.72)'; ctx.fillRect(0,H-58,W,58);
+  ctx.strokeStyle='rgba(255,255,255,0.07)'; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(0,H-58); ctx.lineTo(W,H-58); ctx.stroke();
+
+  // HP bar
+  const hpW=210;
+  ctx.fillStyle='#1a0008'; ctx.fillRect(10,H-46,hpW,16);
+  const hf=Math.max(0,player.hp/player.maxHp);
+  const hg=ctx.createLinearGradient(10,0,10+hpW,0);
+  hg.addColorStop(0,'#ff3344'); hg.addColorStop(1,'#ff0088');
+  ctx.fillStyle=hg; ctx.fillRect(10,H-46,hpW*hf,16);
+  ctx.strokeStyle='#330011'; ctx.lineWidth=1; ctx.strokeRect(10,H-46,hpW,16);
+  ctx.fillStyle='#fff'; ctx.font='10px Courier New'; ctx.textAlign='left';
+  ctx.fillText(`❤ HP  ${Math.ceil(player.hp)} / ${player.maxHp}`, 13,H-33);
+
+  // Energy bar
+  ctx.fillStyle='#000a1a'; ctx.fillRect(10,H-26,hpW,12);
+  const eg=ctx.createLinearGradient(10,0,10+hpW,0);
+  eg.addColorStop(0,'#1155ff'); eg.addColorStop(1,'#00aaff');
+  ctx.fillStyle=eg; ctx.fillRect(10,H-26,hpW*(player.energy/player.maxEnergy),12);
+  ctx.strokeStyle='#002233'; ctx.strokeRect(10,H-26,hpW,12);
+  ctx.fillStyle='#88aaff'; ctx.font='9px Courier New';
+  ctx.fillText(`⚡ ENERGY`, 13,H-16);
+
+  // Controls hint
+  const dashRdy=player.dashCD===0;
+  ctx.fillStyle=dashRdy?'#aaffee':'#334455';
+  ctx.fillText(`[SPACE] DASH${dashRdy?' ✓':` ${Math.round((1-player.dashCD/player.dashMax)*100)}%`}`, 230,H-42);
+  ctx.fillStyle='#445566'; ctx.fillText('[SHIFT/RMB] SHIELD', 230,H-26);
+
+  // Center: organ + wave
+  ctx.textAlign='center';
+  ctx.fillStyle=org.accent; ctx.font='bold 13px Courier New';
+  ctx.shadowColor=org.accent; ctx.shadowBlur=10;
+  ctx.fillText(org.name.toUpperCase(), W/2,H-38);
+  ctx.shadowBlur=0;
+  ctx.fillStyle='#aaa'; ctx.font='10px Courier New';
+  if(isBossWave){ ctx.fillStyle='#ff4455'; ctx.fillText('⚠ BOSS ENCOUNTER ⚠', W/2,H-22); }
+  else          { ctx.fillText(`Wave  ${currentWave+1} / ${ORGANS[currentOrgan].waveConfig.length+1}`, W/2,H-22); }
+
+  // Right: DNA + enemies
+  ctx.textAlign='right';
+  ctx.fillStyle='#aaff88'; ctx.font='bold 13px Courier New';
+  ctx.fillText(`🧬 ${dna} DNA`, W-10,H-38);
+  const ec=isBossWave?(boss&&!boss.dead?1:0):enemies.length;
+  ctx.fillStyle='#ff8866'; ctx.font='10px Courier New';
+  ctx.fillText(`Hostiles: ${ec}`, W-10,H-22);
+
+  // Evolution indicators (top-left)
+  const ada=getAdaptations();
+  if(ada.length>0){
+    ctx.textAlign='left'; ctx.fillStyle='#ff7744'; ctx.font='9px Courier New';
+    ctx.fillText('VIRAL ADAPTATIONS ACTIVE:', 10,20);
+    const lbl={homing:'HOMING SHOTS',pierce:'SHIELD-PIERCE',armor:'ARMORED',minions:'MINION SPAWN'};
+    ada.forEach((a,i)=>{ ctx.fillStyle='#ffaa66'; ctx.fillText(`▸ ${lbl[a]}`, 10,32+i*12); });
+  }
+
+  // Active upgrades (top-right)
+  if(usedUpgradeIds.length>0){
+    ctx.textAlign='right'; ctx.fillStyle='#8899ff'; ctx.font='9px Courier New';
+    ctx.fillText('ACTIVE MODS:', W-10,20);
+    const icons=usedUpgradeIds.map(id=>UPGRADES.find(u=>u.id===id)?.icon||'?');
+    ctx.font='14px Courier New'; ctx.fillText(icons.slice(0,8).join(' '),W-10,35);
+  }
+
+  ctx.textAlign='left'; ctx.shadowBlur=0;
+}
+
+// ════════════════════════════════════════════════════════════
+//  SPAWN & WAVE
+// ════════════════════════════════════════════════════════════
+function spawnEdge(type) {
+  const side=rInt(0,3); let ex,ey;
+  if(side===0){ex=rng(0,W);ey=-35;}
+  else if(side===1){ex=W+35;ey=rng(0,H);}
+  else if(side===2){ex=rng(0,W);ey=H+35;}
+  else{ex=-35;ey=rng(0,H);}
+  const spd = type==='basic'?rng(0.9,1.2):type==='mutated'?rng(1.0,1.4):rng(1.2,1.7);
+  const hp  = type==='basic'?50:type==='mutated'?85:110;
+  const col = type==='basic'?'#ff2244':type==='mutated'?'#ffaa00':'#cc33ff';
+  const e = new Enemy(ex,ey,hp,spd,col,type);
+  applyEvo(e);
+  return e;
+}
+
+function startWave() {
+  enemies=[]; enemyBullets=[]; playerBullets=[]; isBossWave=false; boss=null;
+  const org=ORGANS[currentOrgan];
+  if(currentWave>=org.waveConfig.length){
+    // Boss
+    isBossWave=true;
+    boss=new Boss(org.boss);
+    showTransition(`⚠ BOSS: ${org.boss.name}`);
+    return;
+  }
+  const wc=org.waveConfig[currentWave];
+  for(let i=0;i<wc.basic;i++)   enemies.push(spawnEdge('basic'));
+  for(let i=0;i<wc.mutated;i++) enemies.push(spawnEdge('mutated'));
+  for(let i=0;i<wc.adaptive;i++) enemies.push(spawnEdge('adaptive'));
+  showTransition(`Wave ${currentWave+1}  —  ${org.name}`);
+}
+
+function showTransition(msg){ transitionMsg=msg; transitionTimer=110; }
+
+// ════════════════════════════════════════════════════════════
+//  UPGRADES
+// ════════════════════════════════════════════════════════════
+function genUpgradeChoices(){
+  const avail=UPGRADES.filter(u=>!usedUpgradeIds.includes(u.id));
+  upgradeChoices=[...avail].sort(()=>Math.random()-0.5).slice(0,3);
+  if(upgradeChoices.length===0) upgradeChoices=[UPGRADES[0]];
+}
+
+function applyUpgrade(u){ u.apply(player); usedUpgradeIds.push(u.id); }
+
+// ════════════════════════════════════════════════════════════
+//  COLLISIONS
+// ════════════════════════════════════════════════════════════
+function handleCollisions() {
+  // Player bullets vs enemies/boss
+  for(let bi=playerBullets.length-1;bi>=0;bi--){
+    const b=playerBullets[bi]; if(b.dead) continue;
+    if(isBossWave && boss && !boss.dead){
+      if(dist(b,boss)<b.r+boss.r){
+        boss.takeDamage(b.damage);
+        if(b.explosive) spawnParts(b.x,b.y,'#ff8800',22,6,40,4);
+        if(!b.piercing){ b.dead=true; }
+      }
+    } else {
+      for(const e of enemies){
+        if(!e.dead && dist(b,e)<b.r+e.r){
+          const killed=e.takeDamage(b.damage);
+          if(b.explosive) spawnParts(b.x,b.y,'#ff8800',15,5,30,3);
+          if(killed && b.chainLightning){
+            // Chain to nearest alive enemy
+            let nearest=null,nd=999;
+            for(const e2 of enemies){ if(!e2.dead&&e2!==e){ const d2=dist(e,e2); if(d2<nd){nd=d2;nearest=e2;} } }
+            if(nearest&&nd<120) nearest.takeDamage(b.damage*0.6);
+          }
+          if(!b.piercing){ b.dead=true; break; }
+        }
+      }
+    }
+    if(b.dead) playerBullets.splice(bi,1);
+  }
+
+  // Enemy bullets vs player
+  for(let bi=enemyBullets.length-1;bi>=0;bi--){
+    const b=enemyBullets[bi];
+    if(dist(b,player)<b.r+player.r){ player.takeDamage(b.damage,b.shieldPierce); b.dead=true; }
+    if(b.dead) enemyBullets.splice(bi,1);
+  }
+
+  // Contact damage: enemies vs player
+  for(const e of enemies){ if(dist(e,player)<e.r+player.r) player.takeDamage(0.4); }
+
+  // Poison pads vs enemies
+  if(player.poisonTrail){
+    for(const pad of player.poisonPads){
+      for(const e of enemies){ if(!e.dead && dist(pad,e)<pad.r+e.r && Math.random()<0.06) e.takeDamage(2); }
+    }
+  }
+
+  // Collect dead enemies
+  enemies = enemies.filter(e=>{
+    if(!e.dead) return true;
+    dna+=e.dna; evo.kills++;
+    if(player.absorption) player.hp=Math.min(player.maxHp,player.hp+6);
+    // Mutated division
+    if(e.type==='mutated' && !e.divided && Math.random()<0.45){
+      e.divided=true;
+      for(let k=0;k<2;k++){
+        const mini=new Enemy(e.x+(k?10:-10),e.y,20,1.6,'#ffcc44','basic');
+        mini.r=11; mini.dna=5; applyEvo(mini); enemies.push(mini);
+      }
+    }
+    // Adaptive minion signal
+    if(e.minionReady && !e.dead){ e.minionReady=false; enemies.push(spawnEdge('basic')); }
+    return false;
+  });
+  // Collect adaptive minion requests from still-alive enemies
+  for(const e of enemies){
+    if(e.minionReady){ e.minionReady=false; enemies.push(spawnEdge('basic')); }
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+//  GAME FLOW
+// ════════════════════════════════════════════════════════════
+function initGame(){
+  player=new Player();
+  playerBullets=[]; enemies=[]; enemyBullets=[]; boss=null;
+  currentOrgan=0; currentWave=0; dna=0; isBossWave=false;
+  usedUpgradeIds=[]; upgradeChoices=[];
+  evo.dashes=0; evo.shieldTime=0; evo.dmgRate=0; evo.kills=0;
+  wind={x:0,y:0}; windTimer=0; heartTimer=0; gameTime=0;
+  particles.length=0; bgDots=[];
+  transitionTimer=0; transitionMsg='';
+  initBg(); startWave();
+  gameState=GS.PLAYING;
+}
+
+function advanceWave(){
+  currentWave++;
+  genUpgradeChoices();
+  gameState=GS.UPGRADE;
+}
+
+function advanceOrgan(){
+  currentOrgan++;
+  currentWave=0;
+  if(currentOrgan>=ORGANS.length){ gameState=GS.VICTORY; return; }
+  initBg();
+  genUpgradeChoices();
+  gameState=GS.UPGRADE;
+}
+
+// ════════════════════════════════════════════════════════════
+//  SCREEN DRAWING
+// ════════════════════════════════════════════════════════════
+function drawMenu(){
+  // Animated background
+  ctx.fillStyle='#04000a'; ctx.fillRect(0,0,W,H);
+  // Animated cell blobs
+  const t=Date.now()*0.001;
+  for(let i=0;i<8;i++){
+    const x=W/2+Math.cos(t*0.4+i*Math.PI/4)*250;
+    const y=H/2+Math.sin(t*0.35+i*Math.PI/4)*160;
+    const r=20+Math.sin(t+i)*8;
+    ctx.save(); ctx.globalAlpha=0.12; ctx.fillStyle=['#ff2244','#3388ff','#cc33ff'][i%3];
+    ctx.shadowColor=ctx.fillStyle; ctx.shadowBlur=30;
+    ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fill(); ctx.restore();
+  }
+  // Vignette
+  const v=ctx.createRadialGradient(W/2,H/2,80,W/2,H/2,H*0.9);
+  v.addColorStop(0,'rgba(0,0,0,0)'); v.addColorStop(1,'rgba(0,0,0,0.8)');
+  ctx.fillStyle=v; ctx.fillRect(0,0,W,H);
+
+  // Title
+  ctx.textAlign='center';
+  ctx.font='bold 62px Courier New';
+  ctx.shadowColor='#ff2244'; ctx.shadowBlur=40;
+  ctx.fillStyle='#ff2244';
+  ctx.fillText('MICRO-MANAGER', W/2, H/2-130);
+  ctx.shadowBlur=0;
+  ctx.font='16px Courier New'; ctx.fillStyle='#cc8888';
+  ctx.fillText('You are the immune system\'s last line of defense.', W/2, H/2-90);
+
+  // Organ roadmap
+  ctx.font='bold 12px Courier New'; ctx.fillStyle='#664455';
+  ctx.fillText('— MISSION ZONES —', W/2, H/2-52);
+  const zones=[['🩸','Bloodstream','#ff2244'],['🫁','Lungs','#3388ff'],['❤️','Heart','#cc1144']];
+  zones.forEach(([icon,name,col],i)=>{
+    ctx.fillStyle=col; ctx.shadowColor=col; ctx.shadowBlur=8;
+    ctx.font='13px Courier New';
+    ctx.fillText(`${icon} ${name}`, W/2 + (i-1)*200, H/2-32);
+  });
+  ctx.shadowBlur=0;
+
+  // Controls
+  ctx.fillStyle='#334455'; ctx.font='11px Courier New';
+  const ctrls=[
+    ['WASD / ↑↓←→','Move'],['Mouse Aim','Auto-fires Antibodies'],
+    ['SPACE','Dash (invincible)'],['SHIFT / RMB','Immune Shield'],
+  ];
+  ctrls.forEach(([k,v],i)=>{
+    const cx=W/2+(i<2?-160:70), cy=H/2+30+(i%2)*18;
+    ctx.fillStyle='#888'; ctx.textAlign='right'; ctx.fillText(k,cx+0,cy);
+    ctx.fillStyle='#445'; ctx.textAlign='left'; ctx.fillText(' — '+v,cx+2,cy);
+  });
+
+  // Start
+  const pulse=0.7+Math.sin(Date.now()*0.005)*0.3;
+  ctx.globalAlpha=pulse; ctx.textAlign='center';
+  ctx.font='bold 18px Courier New'; ctx.fillStyle='#aaffee'; ctx.shadowColor='#aaffee'; ctx.shadowBlur=20;
+  ctx.fillText('[ CLICK  OR  PRESS  ENTER  TO  BEGIN ]', W/2, H/2+110);
+  ctx.globalAlpha=1; ctx.shadowBlur=0;
+
+  ctx.fillStyle='#222'; ctx.font='10px Courier New';
+  ctx.fillText('v1.0  —  Micro-Manager: Immune Response', W/2, H-15);
+}
+
+function drawUpgradeScreen(){
+  ctx.fillStyle='rgba(0,0,0,0.88)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  // Title
+  ctx.font='bold 28px Courier New'; ctx.fillStyle='#aaff88'; ctx.shadowColor='#aaff88'; ctx.shadowBlur=20;
+  ctx.fillText('🧬  DNA UPGRADE  🧬', W/2, 70);
+  ctx.shadowBlur=0;
+  ctx.font='13px Courier New'; ctx.fillStyle='#556655';
+  ctx.fillText('Viral mutation detected — choose your immune response:', W/2, 100);
+
+  const cardW=230, cardH=200, gap=22;
+  const totalW=upgradeChoices.length*cardW+(upgradeChoices.length-1)*gap;
+  const startX=(W-totalW)/2;
+
+  upgradeChoices.forEach((u,i)=>{
+    const cx=startX+i*(cardW+gap), cy=170;
+    // Hover check
+    const mx=mouse.x,my=mouse.y;
+    const hover=mx>cx&&mx<cx+cardW&&my>cy&&my<cy+cardH;
+    // BG
+    const typeCol=u.type==='off'?'#441122':u.type==='def'?'#112244':'#221144';
+    ctx.fillStyle=hover?'#1a1a2e':typeCol; ctx.strokeStyle=hover?'#aaffee':'#334455';
+    ctx.lineWidth=hover?2:1;
+    roundRect(cx,cy,cardW,cardH,10);
+    ctx.fill(); ctx.stroke();
+    // Glow on hover
+    if(hover){ ctx.save(); ctx.shadowColor='#aaffee'; ctx.shadowBlur=18; ctx.strokeStyle='#aaffee'; ctx.lineWidth=2; roundRect(cx,cy,cardW,cardH,10); ctx.stroke(); ctx.restore(); }
+    // Icon
+    ctx.font='36px serif'; ctx.fillText(u.icon, cx+cardW/2, cy+52);
+    // Name
+    const typeLabel=u.type==='off'?'OFFENSIVE':u.type==='def'?'DEFENSIVE':'MUTATION';
+    const typeAccent=u.type==='off'?'#ff6677':u.type==='def'?'#6699ff':'#cc66ff';
+    ctx.font='9px Courier New'; ctx.fillStyle=typeAccent;
+    ctx.fillText(typeLabel, cx+cardW/2, cy+72);
+    ctx.font='bold 14px Courier New'; ctx.fillStyle='#eee';
+    ctx.fillText(u.name, cx+cardW/2, cy+96);
+    // Desc
+    ctx.font='10px Courier New'; ctx.fillStyle='#889';
+    wrapText(u.desc, cx+cardW/2, cy+116, cardW-20, 16);
+    // Key hint
+    ctx.font='11px Courier New'; ctx.fillStyle=hover?'#aaffee':'#445';
+    ctx.fillText(`[ ${i+1} ]`, cx+cardW/2, cy+168);
+  });
+
+  // Key hints
+  ctx.fillStyle='#333'; ctx.font='11px Courier New';
+  ctx.fillText('Press 1, 2, or 3  —  or click a card', W/2, H-30);
+  // DNA
+  ctx.fillStyle='#aaff88'; ctx.fillText(`🧬 Total DNA: ${dna}`, W/2, H-12);
+
+  // Handle input
+  if(keys['Digit1']||keys['Numpad1']) selectUpgrade(0);
+  if(keys['Digit2']||keys['Numpad2']) selectUpgrade(1);
+  if(keys['Digit3']||keys['Numpad3']) selectUpgrade(2);
+}
+
+let upgradeClickHandled=false;
+canvas.addEventListener('click', e=>{
+  if(gameState!==GS.UPGRADE) return;
+  const r=canvas.getBoundingClientRect();
+  const mx=(e.clientX-r.left)*(W/r.width), my=(e.clientY-r.top)*(H/r.height);
+  const cardW=230,cardH=200,gap=22;
+  const totalW=upgradeChoices.length*cardW+(upgradeChoices.length-1)*gap;
+  const startX=(W-totalW)/2;
+  upgradeChoices.forEach((_,i)=>{
+    const cx=startX+i*(cardW+gap), cy=170;
+    if(mx>cx&&mx<cx+cardW&&my>cy&&my<cy+cardH) selectUpgrade(i);
+  });
+});
+
+function selectUpgrade(i){
+  if(i<0||i>=upgradeChoices.length) return;
+  applyUpgrade(upgradeChoices[i]);
+  keys['Digit1']=keys['Digit2']=keys['Digit3']=false;
+  // Resume game
+  gameState=GS.PLAYING;
+  startWave();
+}
+
+function drawGameOver(){
+  ctx.fillStyle='rgba(0,0,0,0.92)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.font='bold 52px Courier New'; ctx.fillStyle='#ff2244'; ctx.shadowColor='#ff2244'; ctx.shadowBlur=30;
+  ctx.fillText('INFECTION PREVAILED', W/2, H/2-80);
+  ctx.shadowBlur=0;
+  ctx.font='16px Courier New'; ctx.fillStyle='#884455';
+  ctx.fillText('The immune system has failed.', W/2, H/2-40);
+  ctx.font='18px Courier New'; ctx.fillStyle='#aaff88';
+  ctx.fillText(`🧬 DNA Collected: ${dna}`, W/2, H/2+10);
+  ctx.fillStyle='#556655'; ctx.font='12px Courier New';
+  ctx.fillText(`Organ: ${ORGANS[currentOrgan].name}   Wave: ${currentWave+1}`, W/2, H/2+40);
+  const p=0.6+Math.sin(Date.now()*0.006)*0.4;
+  ctx.globalAlpha=p; ctx.fillStyle='#aaffee'; ctx.font='16px Courier New'; ctx.shadowColor='#aaffee'; ctx.shadowBlur=10;
+  ctx.fillText('[ PRESS ENTER / SPACE TO RETURN ]', W/2, H/2+100);
+  ctx.globalAlpha=1; ctx.shadowBlur=0;
+}
+
+function drawVictory(){
+  ctx.fillStyle='rgba(0,0,10,0.92)'; ctx.fillRect(0,0,W,H);
+  // Firework particles (reuse particle system)
+  if(Math.random()<0.12) spawnParts(rng(100,W-100),rng(100,H-200),['#ff2244','#3388ff','#aaff88','#ffaa00','#cc33ff'][rInt(0,4)],20,6,80,5);
+  ctx.textAlign='center';
+  ctx.font='bold 48px Courier New'; ctx.fillStyle='#aaff88'; ctx.shadowColor='#aaff88'; ctx.shadowBlur=30;
+  ctx.fillText('IMMUNITY RESTORED!', W/2, H/2-100);
+  ctx.shadowBlur=0;
+  ctx.font='16px Courier New'; ctx.fillStyle='#558855';
+  ctx.fillText('All organs cleared. The body survives.', W/2, H/2-60);
+  ctx.font='20px Courier New'; ctx.fillStyle='#aaff88';
+  ctx.fillText(`🧬 Final DNA: ${dna}`, W/2, H/2-10);
+  // Stats
+  ctx.font='12px Courier New'; ctx.fillStyle='#445544';
+  ctx.fillText(`Dashes: ${evo.dashes}   Kills: ${evo.kills}   Shield Time: ${evo.shieldTime} frames`, W/2, H/2+30);
+  const mods=usedUpgradeIds.map(id=>UPGRADES.find(u=>u.id===id)?.icon||'?').join(' ');
+  ctx.fillText(`Upgrades: ${mods||'none'}`, W/2, H/2+52);
+  const p=0.6+Math.sin(Date.now()*0.006)*0.4;
+  ctx.globalAlpha=p; ctx.fillStyle='#aaffee'; ctx.font='16px Courier New'; ctx.shadowColor='#aaffee'; ctx.shadowBlur=10;
+  ctx.fillText('[ PRESS ENTER / SPACE TO RETURN ]', W/2, H/2+120);
+  ctx.globalAlpha=1; ctx.shadowBlur=0;
+}
+
+function drawTransitionOverlay(){
+  if(transitionTimer<=0) return;
+  const alpha=Math.min(1, transitionTimer/30) * Math.min(1,(transitionTimer)/(transitionTimer+1));
+  ctx.save(); ctx.globalAlpha=alpha*0.65; ctx.fillStyle='#000'; ctx.fillRect(0,0,W,H); ctx.restore();
+  ctx.save(); ctx.globalAlpha=alpha; ctx.textAlign='center';
+  ctx.font='bold 24px Courier New';
+  const col=ORGANS[currentOrgan].accent;
+  ctx.fillStyle=col; ctx.shadowColor=col; ctx.shadowBlur=25;
+  ctx.fillText(transitionMsg, W/2, H/2);
+  ctx.restore();
+  transitionTimer--;
+}
+
+// ════════════════════════════════════════════════════════════
+//  UTIL DRAWING
+// ════════════════════════════════════════════════════════════
+function roundRect(x,y,w,h,r){
+  ctx.beginPath(); ctx.moveTo(x+r,y);
+  ctx.lineTo(x+w-r,y); ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+  ctx.lineTo(x+w,y+h-r); ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+  ctx.lineTo(x+r,y+h); ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+  ctx.lineTo(x,y+r); ctx.quadraticCurveTo(x,y,x+r,y); ctx.closePath();
+}
+
+function wrapText(text,cx,y,maxW,lineH){
+  const words=text.split(' '); let line='';
+  for(const w of words){
+    const test=line+w+' ';
+    if(ctx.measureText(test).width>maxW&&line!==''){
+      ctx.fillText(line.trim(),cx,y); line=w+' '; y+=lineH;
+    } else line=test;
+  }
+  ctx.fillText(line.trim(),cx,y);
+}
+
+// ════════════════════════════════════════════════════════════
+//  SCREEN FLASH
+// ════════════════════════════════════════════════════════════
+function triggerFlash(col='#fff',dur=12){ screenFlash=dur; screenFlashColor=col; }
+function drawScreenFlash(){
+  if(screenFlash>0){
+    ctx.save(); ctx.globalAlpha=(screenFlash/15)*0.35; ctx.fillStyle=screenFlashColor;
+    ctx.fillRect(0,0,W,H); ctx.restore(); screenFlash--;
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+//  MAIN GAME UPDATE
+// ════════════════════════════════════════════════════════════
+function update(){
+  if(gameState!==GS.PLAYING) return;
+  gameTime++; updateBg(); updateParticles();
+
+  player.update();
+  if(player.dead){ triggerFlash('#ff0000',20); gameState=GS.GAMEOVER; return; }
+
+  // Player bullets
+  for(let i=playerBullets.length-1;i>=0;i--){ playerBullets[i].update(); if(playerBullets[i].dead) playerBullets.splice(i,1); }
+
+  if(isBossWave){
+    if(boss && !boss.dead){
+      boss.update(player.x,player.y);
+      // Handle boss bullet collisions
+      for(let bi=boss.bullets.length-1;bi>=0;bi--){
+        const b=boss.bullets[bi];
+        if(dist(b,player)<b.r+player.r){ player.takeDamage(b.damage,b.shieldPierce); b.dead=true; }
+        if(b.dead) boss.bullets.splice(bi,1);
+      }
+      // Handle player bullets hitting boss
+      handleCollisions();
+    } else if(boss && boss.dead){
+      dna+=boss.dna; boss=null;
+      triggerFlash('#aaff88',18);
+      advanceOrgan();
+    }
+  } else {
+    // Enemy updates
+    for(const e of enemies) e.update(player.x,player.y);
+    for(let i=enemyBullets.length-1;i>=0;i--){ enemyBullets[i].update(player.x,player.y); if(enemyBullets[i].dead) enemyBullets.splice(i,1); }
+
+    handleCollisions();
+
+    // Wave complete?
+    if(enemies.length===0 && !isBossWave){
+      advanceWave();
+    }
+  }
+}
+
+// ════════════════════════════════════════════════════════════
+//  MAIN GAME DRAW
+// ════════════════════════════════════════════════════════════
+function draw(){
+  ctx.clearRect(0,0,W,H);
+
+  if(gameState===GS.MENU){ drawMenu(); return; }
+  if(gameState===GS.UPGRADE){ drawBg(); updateBg(); drawParticles(); drawUpgradeScreen(); return; }
+  if(gameState===GS.GAMEOVER){ ctx.fillStyle='#000'; ctx.fillRect(0,0,W,H); drawParticles(); drawGameOver(); return; }
+  if(gameState===GS.VICTORY){ ctx.fillStyle='#000'; ctx.fillRect(0,0,W,H); updateParticles(); drawParticles(); drawVictory(); return; }
+
+  // PLAYING
+  drawBg();
+  drawParticles();
+
+  // Bullets
+  for(const b of playerBullets) b.draw();
+  for(const b of enemyBullets)  b.draw();
+
+  // Enemies & Boss
+  if(isBossWave && boss) boss.draw();
+  else for(const e of enemies) e.draw();
+
+  // Player
+  player.draw();
+
+  // HUD
+  drawHUD();
+  drawTransitionOverlay();
+  drawScreenFlash();
+}
+
+// ════════════════════════════════════════════════════════════
+//  GAME LOOP
+// ════════════════════════════════════════════════════════════
+let lastTime=0;
+function loop(ts){
+  const dt=ts-lastTime; lastTime=ts;
+  if(dt<100){ // skip huge dt (tab inactive)
+    update();
+    draw();
+  }
+  requestAnimationFrame(loop);
+}
+
+// ════════════════════════════════════════════════════════════
+//  KICK OFF
+// ════════════════════════════════════════════════════════════
+// Responsive canvas scale
+function resize(){
+  const scale=Math.min(window.innerWidth/W, window.innerHeight/H);
+  canvas.style.width  = Math.floor(W*scale)+'px';
+  canvas.style.height = Math.floor(H*scale)+'px';
+}
+window.addEventListener('resize',resize); resize();
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
